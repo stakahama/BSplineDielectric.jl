@@ -6,11 +6,31 @@ Implementation of Johs and Hale, doi:10.1002/pssa.200777754, 2008
 """
 module BSplineDielectric
 
+using SparseArrays
+
 export MDF, eps2basis, eps1basis, nknots, degree, nbasis, knotpos, knotgen,
+    taper_matrix,
     KnotBoundary, Clamped, PaddedLinear
 
 const IdxVal = Union{Integer, AbstractVector{<:Integer}, AbstractUnitRange{<:Integer}}
 const RealVal = Union{Real, AbstractVector{<:Real}}
+
+#=
+Notation
+
+| symbol            | description               |
+|-------------------+---------------------------|
+| \(k\)             | polynomial degree         |
+| \(k+1\)           | order of spline           |
+| \(x\), \(\omega\) | domain                    |
+| \(t\)             | knot                      |
+| \(m\)             | number of knots           |
+| \(n\)             | number of basis functions |
+
+- \(n = m-k-1\): number of control points; number of columns of design matrix
+- \([t_{k}, t_{m-k-1}]\): domain of data
+- \([t_{i}, t_{i+k+1})\): interval over which values are nonzero for each basis spline (`eps2basis`)
+=#
 
 """
 (MDF) model dielectric function
@@ -32,7 +52,19 @@ where
 - `IdxVal = Union{Integer, AbstractVector{<:Integer}, AbstractUnitRange{<:Integer}}`
 - `RealVal = Union{Real, AbstractVector{<:Real}}`
 The knots and number of knots can be retrieved with `knots` and `nknots`, respectively.
-    """
+
+### Details
+If b = number of break points (interior knots plus endpoints of domain),
+  b = number of break points
+  q = number of interior knots
+  m = total number of knots
+  n = number of basis functions
+  k = spline degree
+q = b-2
+m = q+2(k+1)
+n = m-k-1 = q+k+1
+(each basis function spans k+2 knots or k+1 knot intervals)
+"""
 struct MDF{F,K<:Integer,R<:Real} <: Function
     f::F
     k::K
@@ -147,7 +179,24 @@ function isclamped(k::Int, t::AbstractVector{<:Real})
     b = t[end]
     all(t[1:k+1] .== a) && all(t[end-k:end] .== b)
 end
-                            
+
+"""
+    taper_matrix(n, r)
+
+Sparse `n × (n - 2r)` matrix `T` such that `T * c_int` equals the full
+coefficient vector with `r` linearly tapered coefficients on each end,
+anchored at the outermost retained coefficient. 
+    """
+function taper_matrix(n::Integer, r::Integer)
+    m = n - 2r
+    m >= 1 || throw(ArgumentError("need n > 2r"))
+    w = [1 - i/(r+1) for i in r:-1:1]          # left taper weights, outermost first
+    J = vcat(fill(1, r), 1:m, fill(m, r))
+    V = vcat(w, ones(m), reverse(w))
+    sparse(1:n, J, V, n, m)
+end
+
+
 """
 Basis functions for ε₂ (imaginary dielectric function)
 
@@ -169,9 +218,10 @@ struct of type MDF - can be called as a function.
 
     ## full basis expansion
     plot(x, B(x) * ones(nknots(B)))
-    """
+"""
 function eps2basis(k::Integer, t::AbstractVector{<:Real})
-    n = length(t)
+    m = length(t) # number of knots    
+    n = m - k - 1 # number of basis functions
     # B⁰(i::Integer, x::Real) = t[i] <= x < t[i+1] ? 1.0 : 0.0                  # Eq. 1
     function B⁰(i::Integer, x::Real)
         if t[i] <= x < t[i+1] return 1.0 end
@@ -179,7 +229,7 @@ function eps2basis(k::Integer, t::AbstractVector{<:Real})
         return 0.0
     end    
     function B(k::Integer, i::Integer, x::Real)
-        if (i > n - k - 1) return 0.0 end
+        if (i > n) return 0.0 end
         if k == 0
             return B⁰(i, x)
         else
@@ -217,7 +267,8 @@ struct of type MDF - can be called as a function.
     plot(x, ϕ(x) * ones(nknots(ϕ)))
 """
 function eps1basis(k::Integer, t::AbstractVector{<:Real})
-    n = length(t)
+    m = length(t) # number of knots
+    n = m - k - 1 # number of basis functions
     function I¹(i::Integer, ω::Real)
         #= 
         Offers numerical stability in case of extremely close knot spacings,
@@ -245,7 +296,7 @@ function eps1basis(k::Integer, t::AbstractVector{<:Real})
         return α₀ ⊗ log(abs(1 - 1 / α₀)) - α₁ ⊗ log(abs(1 - 1 / α₁))
     end
     function I(k::Integer, i::Integer, ω::Real)
-        if (i > n - k - 1) return 0.0 end
+        if (i > n) return 0.0 end
         if k == 1 
             return I¹(i, ω)
         else
